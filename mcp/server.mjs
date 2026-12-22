@@ -23,7 +23,8 @@ function log(...args) {
 }
 
 function stateDir() {
-  const base = process.env.KIMI_CODE_HOME || path.join(os.homedir(), '.kimi-code');
+  const envHome = process.env.KIMI_CODE_HOME;
+  const base = envHome && path.isAbsolute(envHome) ? envHome : path.join(os.homedir(), '.kimi-code');
   return path.join(base, 'desk-pet');
 }
 
@@ -36,15 +37,28 @@ function readState() {
 }
 
 // ---------- 依赖自动安装 ----------
+function npmCliPath() {
+  const candidates = [
+    path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
+  ];
+  for (const p of candidates) if (fs.existsSync(p)) return p;
+  return null;
+}
+
 function runNpmInstall(dir) {
   return new Promise((resolve) => {
     log(`npm install in ${dir}`);
     const out = path.join(stateDir(), 'npm-install.log');
     let fd;
     try { fd = fs.openSync(out, 'a'); } catch { fd = 'ignore'; }
-    const child = spawn('npm', ['install', '--no-audit', '--no-fund'], {
+    const npmCli = npmCliPath();
+    const cmd = npmCli ? process.execPath : 'npm';
+    const args = npmCli ? [npmCli, 'install', '--no-audit', '--no-fund'] : ['install', '--no-audit', '--no-fund'];
+    const child = spawn(cmd, args, {
       cwd: dir,
       stdio: ['ignore', fd, fd],
+      shell: !npmCli && process.platform === 'win32',
       env: process.env,
     });
     child.on('exit', (code) => { try { fs.closeSync(fd); } catch { /* ignore */ } resolve(code === 0); });
@@ -52,25 +66,81 @@ function runNpmInstall(dir) {
   });
 }
 
+function runElectronPostinstall() {
+  const electronDir = path.join(APP_DIR, 'node_modules', 'electron');
+  if (process.platform !== 'win32') {
+    return new Promise((resolve) => {
+      const installJs = path.join(electronDir, 'install.js');
+      if (!fs.existsSync(installJs)) return resolve(false);
+      const child = spawn(process.execPath, [installJs], { cwd: electronDir, stdio: 'ignore', env: process.env });
+      child.on('exit', () => resolve(!!electronBinary()));
+      child.on('error', () => resolve(false));
+    });
+  }
+  // Windows: Electron 官方 install.js 内部用的 extract-zip@2.0.1 在 Node 26 下会静默提前退出（仅解出 1 个文件），
+  // 这里改用 @electron/get 下载 zip（保留缓存与镜像支持）+ Windows 10/11 系统自带 tar.exe 解压。
+  return (async () => {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(path.join(APP_DIR, 'package.json'));
+    const distDir = path.join(electronDir, 'dist');
+    try {
+      const { downloadArtifact } = require('@electron/get');
+      const version = JSON.parse(fs.readFileSync(path.join(electronDir, 'package.json'), 'utf8')).version;
+      const checksumsPath = path.join(electronDir, 'checksums.json');
+      const checksums = fs.existsSync(checksumsPath) ? JSON.parse(fs.readFileSync(checksumsPath, 'utf8')) : undefined;
+      const zipPath = await downloadArtifact({
+        version,
+        artifactName: 'electron',
+        mirror: process.env.ELECTRON_MIRROR || undefined,
+        cacheRoot: process.env.electron_config_cache || undefined,
+        checksums,
+        platform: process.platform,
+        arch: process.arch,
+      });
+      fs.rmSync(distDir, { recursive: true, force: true });
+      fs.mkdirSync(distDir, { recursive: true });
+      await new Promise((resolve, reject) => {
+        // 传纯文件名避免 Windows tar 把盘符 "C:" 误认为远程主机
+        const child = spawn('tar.exe', ['-xf', path.basename(zipPath), '-C', distDir], {
+          cwd: path.dirname(zipPath),
+          stdio: 'ignore',
+        });
+        child.on('exit', (code) => code === 0 ? resolve() : reject(new Error('tar exit ' + code)));
+        child.on('error', reject);
+      });
+      const typeSrc = path.join(distDir, 'electron.d.ts');
+      if (fs.existsSync(typeSrc)) fs.renameSync(typeSrc, path.join(electronDir, 'electron.d.ts'));
+      fs.writeFileSync(path.join(electronDir, 'path.txt'), 'electron.exe');
+      return !!electronBinary();
+    } catch (e) {
+      log('electron win32 postinstall fallback failed:', (e && e.message) || e);
+      return false;
+    }
+  })();
+}
+
+async function ensureMcpDeps() {
+  fs.mkdirSync(stateDir(), { recursive: true });
+  const needMcp = !fs.existsSync(path.join(MCP_DIR, 'node_modules', '@modelcontextprotocol', 'sdk'));
+  if (needMcp && !(await runNpmInstall(MCP_DIR))) {
+    throw new Error(`MCP 依赖安装失败（日志: ${path.join(stateDir(), 'npm-install.log')}），请手动在 ${MCP_DIR} 执行 npm install`);
+  }
+}
+
 async function ensureDeps() {
   fs.mkdirSync(stateDir(), { recursive: true });
   const needMcp = !fs.existsSync(path.join(MCP_DIR, 'node_modules', '@modelcontextprotocol', 'sdk'));
   const needApp = !electronBinary();
   if (!needMcp && !needApp) return;
-  if (needMcp && !(await runNpmInstall(MCP_DIR))) {
-    throw new Error(`MCP 依赖安装失败（日志: ${path.join(stateDir(), 'npm-install.log')}），请手动在 ${MCP_DIR} 执行 npm install`);
-  }
+  await ensureMcpDeps();
   if (!electronBinary() && !(await runNpmInstall(APP_DIR))) {
     throw new Error(`Electron 依赖安装失败（日志: ${path.join(stateDir(), 'npm-install.log')}）。国内网络可设置 ELECTRON_MIRROR=https://mirrors.huaweicloud.com/electron/ 后重试`);
   }
-}
-
-// 首次安装要下载 Electron，耗时远超 MCP 握手超时（默认 30s）。
-// 所以只跑一次并缓存 promise：启动时后台预热，真要拉起宠物时再 await。
-let depsPromise = null;
-function ensureDepsOnce() {
-  if (!depsPromise) depsPromise = ensureDeps().catch((e) => { depsPromise = null; throw e; });
-  return depsPromise;
+  // npm install 返回 0 不代表 postinstall 跑过（ignore-scripts / allow-scripts 白名单拦截），
+  // 也不代表解压成功（Node 26 + extract-zip 静默失败），缺二进制时兜底补装。
+  if (!electronBinary() && !(await runElectronPostinstall())) {
+    throw new Error(`Electron 二进制准备失败（install 脚本可能被 npm ignore-scripts/allow-scripts 拦截）。可手动在 ${path.join(APP_DIR, 'node_modules', 'electron')} 执行 node install.js`);
+  }
 }
 
 function electronBinary() {
@@ -82,6 +152,12 @@ function electronBinary() {
   };
   const bin = candidates[process.platform];
   return bin && fs.existsSync(bin) ? bin : null;
+}
+
+let depsPromise = null;
+function ensureDepsOnce() {
+  if (!depsPromise) depsPromise = ensureDeps().catch((e) => { depsPromise = null; throw e; });
+  return depsPromise;
 }
 
 // ---------- bridge 通信 ----------
@@ -161,7 +237,9 @@ async function doEnsurePet() {
 const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2) }] });
 
 async function main() {
-  // 后台预热依赖：在这里 await 会让握手超过客户端启动超时（首次要下载 Electron）
+  // MCP SDK 必须先装好再 import（否则全新环境 import 失败会进程退出并打断后台安装）；
+  // Electron 包下载慢，继续后台预热以免 MCP 握手超时。
+  await ensureMcpDeps();
   ensureDepsOnce().catch((e) => log('deps preinstall failed:', (e && e.message) || e));
   const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
