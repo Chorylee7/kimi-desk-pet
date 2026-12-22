@@ -796,7 +796,7 @@ async function moveTo(tx, ty) {
     const pet = stage.querySelector('.pet');
     if (pet) {
       pet.classList.remove('idle', 'busy', 'walking');
-      pet.style.setProperty('--flip', tx >= sx ? 1 : -1);
+      pet.style.setProperty('--flip', settings.pet === 'custom' ? 1 : (tx >= sx ? 1 : -1));
       pet.classList.add('walking');
     }
     const t0 = performance.now();
@@ -812,7 +812,7 @@ async function moveTo(tx, ty) {
       }, 16);
       wanderTick = tick;
     });
-    if (my === walkToken && pet) { pet.classList.remove('walking'); pet.classList.add(baseClass()); syncBusy(); }
+    if (my === walkToken && pet) { pet.classList.remove('walking'); pet.style.setProperty('--flip', 1); pet.classList.add(baseClass()); syncBusy(); }
   } catch (e) { /* ignore */ }
   scheduleWander();
 }

@@ -22,7 +22,8 @@ const CHEER_UP = [
 ];
 
 function stateDir() {
-  const base = process.env.KIMI_CODE_HOME || path.join(os.homedir(), '.kimi-code');
+  const envHome = process.env.KIMI_CODE_HOME;
+  const base = envHome && path.isAbsolute(envHome) ? envHome : path.join(os.homedir(), '.kimi-code');
   const dir = path.join(base, 'desk-pet');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
